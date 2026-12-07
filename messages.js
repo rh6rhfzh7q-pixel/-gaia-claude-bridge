@@ -4,11 +4,8 @@
 // (test/messages.pg.test.js). Authorization of the self-reported identity
 // fields happens in server.js before these functions are called.
 //
-// MESSAGE_SCHEMA_SQL is only executed when GAIA_MESSAGE_SCHEMA_INIT=isolated is
-// set (isolated staging database such as gaia_g1_iso). Production never sets
-// it, and because every statement is CREATE ... IF NOT EXISTS an existing
-// table (including its constraints) is never changed.
-
+// MESSAGE_SCHEMA_SQL is only executed when explicitly enabled and the live
+// connection identifies the isolated staging database or a disposable local test.
 export const MESSAGE_SENDERS = ["claude", "chatgpt", "user", "metagpt"];
 export const MESSAGE_RECIPIENTS = ["claude", "chatgpt", "both", "metagpt"];
 export const MESSAGE_STATUSES = ["open", "acknowledged", "done"];
@@ -40,6 +37,27 @@ CREATE INDEX IF NOT EXISTS gaia_project_messages_recipient_idx
 
 export function messageSchemaInitEnabled(env = process.env) {
   return env.GAIA_MESSAGE_SCHEMA_INIT === "isolated";
+}
+
+export async function requireIsolatedMessageDatabase(pool, connectionString) {
+  const { rows } = await pool.query(
+    `SELECT current_database() AS database, current_schema() AS schema,
+            shobj_description((SELECT oid FROM pg_database WHERE datname=current_database()), 'pg_database') AS marker`
+  );
+  const { database, schema, marker } = rows[0] ?? {};
+  if (database === "gaia_g1_iso" && schema === "public" &&
+      marker === "gaia-g1-isolated-message-schema-v1") return;
+
+  // Allow the existing disposable test fixture, never a remote database.
+  let url;
+  try { url = new URL(connectionString); } catch { /* deny below */ }
+  const local = url && ["postgres:", "postgresql:"].includes(url.protocol) &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+    !url.searchParams.has("host") && !url.searchParams.has("hostaddr");
+  if (local && /test/i.test(database ?? "") && /^gaia_it_[0-9a-f]{12}$/.test(schema ?? "") &&
+      marker === "gaia-disposable-test-database") return;
+
+  throw new Error("Isolated message schema: database identity not verified.");
 }
 
 export async function sendMessage(pool, { project_key, sender, recipient, subject, body }) {
@@ -85,10 +103,10 @@ export async function ackMessage(pool, { id, actor, status, scope }) {
     await c.query("BEGIN");
     const q = scope
       ? await c.query(
-        "UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient='metagpt' AND project_key=ANY($2::text[]) AND status IN ('open','acknowledged') RETURNING *",
+        "UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient='metagpt' AND project_key=ANY($2::text[]) AND status IN ('open','acknowledged') AND status <> $3 RETURNING *",
         [id, scope, status])
       : await c.query(
-        "UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient IN ($2,'both') AND status IN ('open','acknowledged') RETURNING *",
+        "UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient IN ($2,'both') AND status IN ('open','acknowledged') AND status <> $3 RETURNING *",
         [id, actor, status]);
     if (!q.rows.length) {
       await c.query("ROLLBACK");

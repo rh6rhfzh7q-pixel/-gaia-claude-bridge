@@ -59,3 +59,12 @@ Without that variable the integration tests are skipped. Do not use a production
 database for tests.
 
 The test suite never inherits `DATABASE_URL` into its spawned bridges.
+
+### Isolated message schema
+
+Setting `GAIA_MESSAGE_SCHEMA_INIT=isolated` requires the live database to be
+`gaia_g1_iso`, in schema `public`, with database comment
+`gaia-g1-isolated-message-schema-v1`. An administrator must set that comment
+only after independently verifying the isolated staging database, before
+enabling the service flag. Missing or mismatched identity blocks
+initialization before database writes. Do not mark a production database.

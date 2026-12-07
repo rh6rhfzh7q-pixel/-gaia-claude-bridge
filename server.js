@@ -10,7 +10,7 @@ import {
   listTasks, readDispatchConfig, readSigningKey, sweep
 } from "./tasks.js";
 import { IDENTITY_PRINCIPALS, METAGPT_TOOLS, TASK_PRINCIPALS, readMetagptProjectKeys, resolvePrincipal } from "./auth.js";
-import { MESSAGE_RECIPIENTS, MESSAGE_SCHEMA_SQL, MESSAGE_SENDERS, ackMessage, listInbox, messageSchemaInitEnabled, sendMessage } from "./messages.js";
+import { MESSAGE_RECIPIENTS, MESSAGE_SCHEMA_SQL, MESSAGE_SENDERS, ackMessage, listInbox, messageSchemaInitEnabled, requireIsolatedMessageDatabase, sendMessage } from "./messages.js";
 
 const app = express();
 app.use(express.json({ limit: "100kb" }));
@@ -38,6 +38,9 @@ function ensureMemory() {
   }
   if (!initialization) {
     initialization = (async () => {
+      if (messageSchemaInitEnabled()) {
+        await requireIsolatedMessageDatabase(pool, process.env.DATABASE_URL);
+      }
       await pool.query(`
         CREATE TABLE IF NOT EXISTS gaia_memory (
           id BIGSERIAL PRIMARY KEY,
@@ -347,7 +350,7 @@ function ensureMessages(){
 let taskSchema;
 function ensureTasks(){
   if(!taskSchema){
-    taskSchema=ensureMemory().then(()=>pool.query(TASK_SCHEMA_SQL)).then(()=>readDispatchConfig().intakeRole?pool.query(TASK_INTAKE_SQL):null).catch((error)=>{taskSchema=undefined;throw error;});
+    taskSchema=ensureMessages().then(()=>pool.query(TASK_SCHEMA_SQL)).then(()=>readDispatchConfig().intakeRole?pool.query(TASK_INTAKE_SQL):null).catch((error)=>{taskSchema=undefined;throw error;});
   }
   return taskSchema;
 }

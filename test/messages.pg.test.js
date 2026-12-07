@@ -54,6 +54,8 @@ test("hub messages and MetaGPT scope against PostgreSQL (isolated schema)", { sk
       const ack = await ackMessage(pool, { id: inScope.id, actor: "metagpt", status: "acknowledged", scope: SCOPE });
       assert.equal(ack.updated, true);
       assert.equal(ack.message.status, "acknowledged");
+      assert.equal((await ackMessage(pool, { id: inScope.id, actor: "metagpt", status: "acknowledged", scope: SCOPE })).updated, false,
+        "an identical acknowledgement does not emit a second event");
       assert.equal((await ackMessage(pool, { id: inScope.id, actor: "metagpt", status: "done", scope: SCOPE })).updated, true);
       assert.equal((await ackMessage(pool, { id: inScope.id, actor: "metagpt", status: "done", scope: SCOPE })).updated, false, "exactly once");
 
@@ -68,6 +70,25 @@ test("hub messages and MetaGPT scope against PostgreSQL (isolated schema)", { sk
         "message_status_changed:metagpt", "message_status_changed:metagpt", "message_sent:metagpt"
       ]);
       assert.equal(events.filter((e) => e.event_type === "message_status_changed").every((e) => e.mid === String(inScope.id)), true);
+    });
+
+    await t.test("rejects a wrongly targeted database before any bridge tables are created", async () => {
+      const url = new URL(process.env.GAIA_TEST_DATABASE_URL);
+      // The guarded disposable database is local, but public is not a permitted test schema.
+      url.searchParams.set("options", "-c search_path=public");
+      const srv = await startServer({ DATABASE_URL: url.toString(), GAIA_MESSAGE_SCHEMA_INIT: "isolated" });
+      try {
+        assert.equal((await fetch(srv.base + "/health")).status, 503);
+        const sid = await openSession(srv.base, CLAUDE_TOKEN);
+        const attempt = await call(srv.base, CLAUDE_TOKEN, sid, "gaia_message_send",
+          { project_key: SCOPE[0], sender: "claude", recipient: "metagpt", subject: "must not write", body: "test" });
+        assert.equal(attempt.isError, true);
+        const { rows } = await pool.query(
+          "SELECT table_name FROM information_schema.tables WHERE table_schema='public' AND table_name IN ('gaia_memory','gaia_tasks','gaia_project_messages','gaia_project_events')");
+        assert.deepEqual(rows, []);
+      } finally {
+        srv.child.kill();
+      }
     });
 
     await t.test("end to end through the bridge with GAIA_MESSAGE_SCHEMA_INIT=isolated", async () => {
