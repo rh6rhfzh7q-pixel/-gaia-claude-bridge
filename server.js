@@ -9,7 +9,7 @@ import {
   DISPATCHING_TYPES, TASK_INTAKE_SQL, TASK_SCHEMA_SQL, claimTask, completeTask, createTask, dispatchTask, getTask, heartbeatTask,
   listTasks, readDispatchConfig, readSigningKey, sweep
 } from "./tasks.js";
-import { TASK_PRINCIPALS, resolvePrincipal } from "./auth.js";
+import { IDENTITY_PRINCIPALS, METAGPT_TOOLS, TASK_PRINCIPALS, readMetagptProjectKeys, resolvePrincipal } from "./auth.js";
 
 const app = express();
 app.use(express.json({ limit: "100kb" }));
@@ -96,16 +96,26 @@ function createServer({ principal } = {}) {
     gaia_message_ack: "actor", gaia_control_item_progress: "actor", gaia_executive_review_record: "actor"
   };
   const registerTool = server.registerTool.bind(server);
+  const isMetagpt = principal === "metagpt";
   server.registerTool = (name, config, handler) => {
+    // The restricted MetaGPT role only ever sees its four message tools.
+    if (isMetagpt && !METAGPT_TOOLS.has(name)) return undefined;
     const field = ACTOR_FIELDS[name];
     if (!field) return registerTool(name, config, handler);
     return registerTool(name, config, async (args, extra) => {
-      if (TASK_PRINCIPALS.has(principal) && args?.[field] !== principal) {
+      if (IDENTITY_PRINCIPALS.has(principal) && args?.[field] !== principal) {
         return { isError: true, content: [{ type: "text", text: `Forbidden: ${field} must match the authenticated principal (${principal}).` }] };
+      }
+      // Only the MetaGPT token may act as "metagpt" (also not the legacy token).
+      if (!isMetagpt && args?.[field] === "metagpt") {
+        return { isError: true, content: [{ type: "text", text: `Forbidden: ${field} "metagpt" requires the MetaGPT token.` }] };
       }
       return handler(args, extra);
     });
   };
+  // MetaGPT is limited to the configured project keys (fail closed when unset).
+  const metagptScope = () => readMetagptProjectKeys();
+  const outOfScope = { isError: true, content: [{ type: "text", text: "Forbidden: project_key is outside the MetaGPT scope (GAIA_METAGPT_PROJECT_KEYS)." }] };
   const namespace = z.string().min(1).default("gaia");
   const key = z.string().min(1);
 
@@ -184,15 +194,26 @@ function createServer({ principal } = {}) {
     }catch(e){await c.query("ROLLBACK");throw e}finally{c.release()}
   }));
   server.registerTool("gaia_changes_since",{description:"Read ordered changes after event ID; no automatic wake-up",inputSchema:{after_id:z.number().int().min(0).default(0),limit:z.number().int().min(1).max(100).default(50)}},memoryTool(async({after_id,limit})=>({events:(await pool.query("SELECT * FROM gaia_project_events WHERE id>$1 ORDER BY id ASC LIMIT $2",[after_id,limit])).rows})));
-  server.registerTool("gaia_message_send",{description:"Store a message for another assistant; does not activate the recipient",inputSchema:{project_key:key,sender:z.enum(["claude","chatgpt","user"]),recipient:z.enum(["claude","chatgpt","both"]),subject:z.string().min(1),body:z.string().min(1)}},memoryTool(async({project_key,sender,recipient,subject,body})=>{
+  server.registerTool("gaia_message_send",{description:"Store a message for another assistant; does not activate the recipient",inputSchema:{project_key:key,sender:z.enum(["claude","chatgpt","user","metagpt"]),recipient:z.enum(["claude","chatgpt","both","metagpt"]),subject:z.string().min(1),body:z.string().min(1)}},async(args,extra)=>{
+    if(isMetagpt&&!metagptScope().includes(args.project_key)) return outOfScope;
+    if(isMetagpt&&args.recipient==="metagpt") return {isError:true,content:[{type:"text",text:"Forbidden: MetaGPT cannot send messages to itself."}]};
+    return sendMessage(args,extra);
+  });
+  const sendMessage=memoryTool(async({project_key,sender,recipient,subject,body})=>{
     const c=await pool.connect();try{await c.query("BEGIN");const q=await c.query("INSERT INTO gaia_project_messages(project_key,sender,recipient,subject,body) VALUES($1,$2,$3,$4,$5) RETURNING *",[project_key,sender,recipient,subject,body]);await c.query("INSERT INTO gaia_project_events(project_key,event_type,actor,payload) VALUES($1,'message_sent',$2,$3::jsonb)",[project_key,sender,JSON.stringify({message_id:q.rows[0].id,recipient,subject})]);await c.query("COMMIT");return{message:q.rows[0]}}catch(e){await c.query("ROLLBACK");throw e}finally{c.release()}
+  });
+  server.registerTool("gaia_message_inbox",{description:"Read internal incoming messages",inputSchema:{recipient:z.enum(["claude","chatgpt","metagpt"]),status:z.enum(["open","acknowledged","done","all"]).default("open"),limit:z.number().int().min(1).max(100).default(30)}},memoryTool(async({recipient,status,limit})=>{
+    // MetaGPT: only messages addressed to "metagpt" itself and only in its scope.
+    if(isMetagpt) return {messages:(await pool.query("SELECT * FROM gaia_project_messages WHERE recipient='metagpt' AND project_key=ANY($1::text[]) AND ($2='all' OR status=$2) ORDER BY id DESC LIMIT $3",[metagptScope(),status,limit])).rows};
+    return {messages:(await pool.query("SELECT * FROM gaia_project_messages WHERE recipient IN ($1,'both') AND ($2='all' OR status=$2) ORDER BY id DESC LIMIT $3",[recipient,status,limit])).rows};
   }));
-  server.registerTool("gaia_message_inbox",{description:"Read internal incoming messages",inputSchema:{recipient:z.enum(["claude","chatgpt"]),status:z.enum(["open","acknowledged","done","all"]).default("open"),limit:z.number().int().min(1).max(100).default(30)}},memoryTool(async({recipient,status,limit})=>({messages:(await pool.query("SELECT * FROM gaia_project_messages WHERE recipient IN ($1,'both') AND ($2='all' OR status=$2) ORDER BY id DESC LIMIT $3",[recipient,status,limit])).rows})));
 
   server.registerTool("gaia_project_list",{description:"List all current GAIA project states with versions",inputSchema:{limit:z.number().int().min(1).max(100).default(50)}},memoryTool(async({limit})=>({projects:(await pool.query("SELECT * FROM gaia_project_state ORDER BY updated_at DESC LIMIT $1",[limit])).rows})));
-  server.registerTool("gaia_message_ack",{description:"Acknowledge or complete an incoming GAIA message. Only the recipient may act.",inputSchema:{id:z.number().int().min(1),actor:z.enum(["claude","chatgpt"]),status:z.enum(["acknowledged","done"])}},memoryTool(async({id,actor,status})=>{
+  server.registerTool("gaia_message_ack",{description:"Acknowledge or complete an incoming GAIA message. Only the recipient may act.",inputSchema:{id:z.number().int().min(1),actor:z.enum(["claude","chatgpt","metagpt"]),status:z.enum(["acknowledged","done"])}},memoryTool(async({id,actor,status})=>{
     const c=await pool.connect();try{await c.query("BEGIN");
-    const q=await c.query("UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient IN ($2,'both') AND status IN ('open','acknowledged') RETURNING *",[id,actor,status]);
+    const q=isMetagpt
+      ? await c.query("UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient='metagpt' AND project_key=ANY($2::text[]) AND status IN ('open','acknowledged') RETURNING *",[id,metagptScope(),status])
+      : await c.query("UPDATE gaia_project_messages SET status=$3,updated_at=NOW() WHERE id=$1 AND recipient IN ($2,'both') AND status IN ('open','acknowledged') RETURNING *",[id,actor,status]);
     if(!q.rows.length){await c.query("ROLLBACK");return{updated:false,message:"No eligible message, or already completed"}}
     await c.query("INSERT INTO gaia_project_events(project_key,event_type,actor,payload) VALUES($1,'message_status_changed',$2,$3::jsonb)",[q.rows[0].project_key,actor,JSON.stringify({message_id:id,status})]);await c.query("COMMIT");return{updated:true,message:q.rows[0]};
     }catch(e){await c.query("ROLLBACK");throw e}finally{c.release()}

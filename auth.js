@@ -4,6 +4,10 @@
 // decides who is acting:
 //   GAIA_MCP_TOKEN_CLAUDE  -> principal "claude"
 //   GAIA_MCP_TOKEN_CHATGPT -> principal "chatgpt"
+//   GAIA_MCP_TOKEN_METAGPT -> principal "metagpt" (restricted coordinator role:
+//                             message tools only, limited to the project keys in
+//                             GAIA_METAGPT_PROJECT_KEYS; no task, memory, project
+//                             or control-tower access; see server.js)
 //   GAIA_MCP_TOKEN         -> principal "legacy" (existing shared token; kept so
 //                             current connectors keep working, but it has NO
 //                             access to the task tools)
@@ -15,9 +19,22 @@ import { timingSafeEqual } from "node:crypto";
 
 export const TASK_PRINCIPALS = new Set(["claude", "chatgpt"]);
 
+// Principals whose self-reported actor/sender/recipient must match the token.
+export const IDENTITY_PRINCIPALS = new Set(["claude", "chatgpt", "metagpt"]);
+
+// The only tools registered for the restricted MetaGPT principal.
+export const METAGPT_TOOLS = new Set(["gaia_status", "gaia_message_send", "gaia_message_inbox", "gaia_message_ack"]);
+
+// Project keys MetaGPT may use. Fail closed: unset or empty -> no project allowed.
+export function readMetagptProjectKeys(env = process.env) {
+  const raw = typeof env.GAIA_METAGPT_PROJECT_KEYS === "string" ? env.GAIA_METAGPT_PROJECT_KEYS : "";
+  return [...new Set(raw.split(",").map((k) => k.trim()).filter((k) => /^[A-Za-z0-9_.:-]{1,100}$/.test(k)))];
+}
+
 const SOURCES = [
   ["claude", "GAIA_MCP_TOKEN_CLAUDE"],
   ["chatgpt", "GAIA_MCP_TOKEN_CHATGPT"],
+  ["metagpt", "GAIA_MCP_TOKEN_METAGPT"],
   ["legacy", "GAIA_MCP_TOKEN"]
 ];
 
